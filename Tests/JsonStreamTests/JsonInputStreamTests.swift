@@ -493,9 +493,85 @@ final class JsonInputStreamTests: XCTestCase {
                 break
             }
         }
-        
+
         XCTAssertEqual(cameraPath, "starship.features[0].sensors[1]")
         XCTAssertEqual(typePath, "starship.type")
+    }
+
+    func testAppendRawValue_StringPreservesEscapes() throws {
+        let jis = try makeStream(#""\u20ac123 \"blah\/\" (\\) \r\n""#)
+        var raw = Data()
+
+        XCTAssertEqual(try jis.appendRawValue(to: &raw), .string)
+        XCTAssertEqual(String(data: raw, encoding: .utf8), #""\u20ac123 \"blah\/\" (\\) \r\n""#)
+        XCTAssertNil(try jis.appendRawValue(to: &raw))
+    }
+
+    func testAppendRawValue_NestedArrayPreservesFormatting() throws {
+        let source = """
+        [  "plain text" , {"type":"structured-content","content":["a",{"tag":"b"}]}  ]
+        """
+        let jis = try makeStream(source)
+        var raw = Data()
+
+        XCTAssertEqual(try jis.appendRawValue(to: &raw), .array)
+        XCTAssertEqual(String(data: raw, encoding: .utf8), source)
+        XCTAssertNil(try jis.appendRawValue(to: &raw))
+    }
+
+    func testAppendRawValue_ScalarsAtRoot() throws {
+        let cases: [(String, JsonRawValueKind)] = [
+            ("12.5e3", .number),
+            ("true", .bool),
+            ("null", .null)
+        ]
+
+        for (source, expectedKind) in cases {
+            let jis = try makeStream(source)
+            var raw = Data()
+
+            XCTAssertEqual(try jis.appendRawValue(to: &raw), expectedKind)
+            XCTAssertEqual(String(data: raw, encoding: .utf8), source)
+            XCTAssertNil(try jis.appendRawValue(to: &raw))
+        }
+    }
+
+    func testAppendRawValue_IteratesArrayAndObjectContexts() throws {
+        let arrayStream = try makeStream(#"["one", {"nested":[1,2]}, null]"#)
+        XCTAssertEqual(try arrayStream.read(), .startArray(nil))
+
+        var first = Data()
+        XCTAssertEqual(try arrayStream.appendRawValue(to: &first), .string)
+        XCTAssertEqual(String(data: first, encoding: .utf8), #""one""#)
+
+        var second = Data()
+        XCTAssertEqual(try arrayStream.appendRawValue(to: &second), .object)
+        XCTAssertEqual(String(data: second, encoding: .utf8), #"{"nested":[1,2]}"#)
+
+        var third = Data()
+        XCTAssertEqual(try arrayStream.appendRawValue(to: &third), .null)
+        XCTAssertEqual(String(data: third, encoding: .utf8), "null")
+
+        var none = Data()
+        XCTAssertNil(try arrayStream.appendRawValue(to: &none))
+        XCTAssertNil(try arrayStream.read())
+
+        let objectStream = try makeStream(#"{"a":"x","b":[true,false]}"#)
+        XCTAssertEqual(try objectStream.read(), .startObject(nil))
+
+        var objectFirst = Data()
+        XCTAssertEqual(try objectStream.appendRawValue(to: &objectFirst), .string)
+        XCTAssertEqual(String(data: objectFirst, encoding: .utf8), #""x""#)
+        XCTAssertEqual(objectStream.pathString, "a")
+
+        var objectSecond = Data()
+        XCTAssertEqual(try objectStream.appendRawValue(to: &objectSecond), .array)
+        XCTAssertEqual(String(data: objectSecond, encoding: .utf8), #"[true,false]"#)
+        XCTAssertEqual(objectStream.pathString, "b")
+
+        var objectNone = Data()
+        XCTAssertNil(try objectStream.appendRawValue(to: &objectNone))
+        XCTAssertNil(try objectStream.read())
     }
             
     func makeStream(_ s: String, bufferCapacity: Int? = nil,
@@ -510,4 +586,3 @@ final class JsonInputStreamTests: XCTestCase {
             numberParsing: numberParsing)
     }
 }
-

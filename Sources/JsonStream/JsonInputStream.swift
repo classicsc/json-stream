@@ -77,6 +77,15 @@ public enum JsonToken: Equatable {
     case bool(_ key: JsonKey?, _ value: Bool)
     case null(_ key: JsonKey?)
 }
+
+public enum JsonRawValueKind: Equatable {
+    case object
+    case array
+    case string
+    case number
+    case bool
+    case null
+}
     
 public final class JsonInputStream: Sequence, IteratorProtocol {
     enum ParseState {
@@ -323,6 +332,103 @@ public final class JsonInputStream: Sequence, IteratorProtocol {
             return .failure(error)
         }
     }
+
+    public func appendRawValue(to output: inout Data) throws -> JsonRawValueKind? {
+        guard var c = try nextContentByte() else {
+            guard case .root = state.last else {
+                throw err(.unexpectedEOF)
+            }
+            guard rootValueSeen else {
+                throw err(.unexpectedEOF)
+            }
+            return nil
+        }
+
+        switch state.last! {
+        case .object:
+            if c == Ascii.rightBrace {
+                guard case let .object(index) = try popState() else {
+                    throw err(.unexpectedError, "Expected object parsing state")
+                }
+                if index >= 0 {
+                    popPath()
+                }
+                return nil
+            }
+
+            let nextIndex = try incrementObjectIndex()
+
+            if c == Ascii.comma {
+                guard nextIndex > 0 else {
+                    throw errUnexpectedInput(c, expected: "property")
+                }
+                popPath()
+                if let next = try nextContentByte() {
+                    c = next
+                } else {
+                    throw err(.unexpectedEOF)
+                }
+            } else if nextIndex != 0 {
+                throw errUnexpectedInput(c, expected: ",")
+            }
+
+            guard c == Ascii.quote else {
+                throw errUnexpectedInput(c, expected: "\"")
+            }
+
+            let key = try JsonKey.name(readPropertyName())
+            path.append(key)
+            return try appendRawCurrentValue(to: &output)
+
+        case .array:
+            if c == Ascii.rightSquare {
+                guard case let .array(index) = try popState() else {
+                    throw err(.unexpectedError, "Expected array parsing state")
+                }
+                if index >= 0 {
+                    popPath()
+                }
+                return nil
+            }
+
+            let nextIndex = try incrementArrayIndex()
+
+            if c == Ascii.comma {
+                guard nextIndex > 0 else {
+                    throw errUnexpectedInput(c, expected: "array element")
+                }
+                guard case .index = popPath() else {
+                    throw err(.unexpectedError, "Path not ending with array index")
+                }
+                if let next = try nextContentByte() {
+                    c = next
+                } else {
+                    throw err(.unexpectedEOF)
+                }
+            } else if nextIndex != 0 {
+                throw errUnexpectedInput(c, expected: ",")
+            }
+
+            path.append(.index(nextIndex))
+            pushback()
+            return try appendRawCurrentValue(to: &output)
+
+        case .root:
+            pushback()
+            let kind = try appendRawCurrentValue(to: &output)
+
+            if rootValueSeen {
+                throw errUnexpectedInput(c, expected: "End of input")
+            }
+            rootValueSeen = true
+
+            guard try nextContentByte() == nil else {
+                throw errUnexpectedInput(c, expected: "End of input")
+            }
+
+            return kind
+        }
+    }
     
     func readValue(_ key: JsonKey?) throws -> JsonToken? {
         guard let c = try nextContentByte() else {
@@ -354,6 +460,39 @@ public final class JsonInputStream: Sequence, IteratorProtocol {
                 return try .number(key, readNumber())
             } else {
                 throw errUnexpectedInput(c)
+            }
+        }
+    }
+
+    func appendRawCurrentValue(to output: inout Data) throws -> JsonRawValueKind? {
+        guard let c = try nextContentByte() else {
+            return nil
+        }
+
+        return try appendRawValue(startingWith: c, to: &output)
+    }
+
+    func appendRawValue(startingWith first: UInt8, to output: inout Data) throws -> JsonRawValueKind {
+        let valueStart = pos - 1
+
+        switch first {
+        case Ascii.quote:
+            return try appendRawString(startingAt: valueStart, to: &output)
+        case Ascii.leftBrace:
+            return try appendRawComposite(startingAt: valueStart, opening: first, to: &output)
+        case Ascii.leftSquare:
+            return try appendRawComposite(startingAt: valueStart, opening: first, to: &output)
+        case Ascii.n:
+            return try appendRawLiteral(startingAt: valueStart, suffix: "ull", kind: .null, to: &output)
+        case Ascii.t:
+            return try appendRawLiteral(startingAt: valueStart, suffix: "rue", kind: .bool, to: &output)
+        case Ascii.f:
+            return try appendRawLiteral(startingAt: valueStart, suffix: "alse", kind: .bool, to: &output)
+        default:
+            if isStartOfNumber(first) {
+                return try appendRawNumber(startingAt: valueStart, firstByte: first, to: &output)
+            } else {
+                throw errUnexpectedInput(first)
             }
         }
     }
@@ -820,6 +959,226 @@ public final class JsonInputStream: Sequence, IteratorProtocol {
         }
         
         return s
+    }
+
+    func appendRawString(startingAt start: Int, to output: inout Data) throws -> JsonRawValueKind {
+        var segmentStart = start
+        var escaping = false
+
+        while let c = try nextBufferedByte(segmentStart: &segmentStart, output: &output) {
+            if escaping {
+                escaping = false
+                continue
+            }
+
+            if c == Ascii.backslash {
+                escaping = true
+                continue
+            }
+
+            if c == Ascii.quote {
+                appendBufferedRange(segmentStart..<pos, to: &output)
+                return .string
+            }
+
+            if isControlCharacter(c) {
+                throw err(.unescapedControlCharacter)
+            }
+        }
+
+        throw err(.unexpectedEOF)
+    }
+
+    func appendRawComposite(startingAt start: Int, opening: UInt8, to output: inout Data) throws -> JsonRawValueKind {
+        var segmentStart = start
+        var stack = [opening]
+        var escaping = false
+        var inString = false
+
+        while let c = try nextBufferedByte(segmentStart: &segmentStart, output: &output) {
+            if inString {
+                if escaping {
+                    escaping = false
+                    continue
+                }
+
+                if c == Ascii.backslash {
+                    escaping = true
+                    continue
+                }
+
+                if c == Ascii.quote {
+                    inString = false
+                    continue
+                }
+
+                if isControlCharacter(c) {
+                    throw err(.unescapedControlCharacter)
+                }
+
+                continue
+            }
+
+            switch c {
+            case Ascii.quote:
+                inString = true
+            case Ascii.leftBrace, Ascii.leftSquare:
+                stack.append(c)
+            case Ascii.rightBrace:
+                guard stack.last == Ascii.leftBrace else {
+                    throw errUnexpectedInput(c)
+                }
+                stack.removeLast()
+            case Ascii.rightSquare:
+                guard stack.last == Ascii.leftSquare else {
+                    throw errUnexpectedInput(c)
+                }
+                stack.removeLast()
+            default:
+                break
+            }
+
+            if stack.isEmpty {
+                appendBufferedRange(segmentStart..<pos, to: &output)
+                return opening == Ascii.leftBrace ? .object : .array
+            }
+        }
+
+        throw err(.unexpectedEOF)
+    }
+
+    func appendRawLiteral(
+        startingAt start: Int,
+        suffix: String,
+        kind: JsonRawValueKind,
+        to output: inout Data
+    ) throws -> JsonRawValueKind {
+        var segmentStart = start
+
+        for expected in suffix.utf8 {
+            guard let c = try nextBufferedByte(segmentStart: &segmentStart, output: &output) else {
+                throw err(.unexpectedEOF)
+            }
+
+            guard c == expected else {
+                throw errUnexpectedInput(c, expected: String(UnicodeScalar(expected)))
+            }
+        }
+
+        try validateScalarDelimiter(segmentStart: &segmentStart, output: &output)
+        appendBufferedRange(segmentStart..<pos, to: &output)
+        return kind
+    }
+
+    func appendRawNumber(startingAt start: Int, firstByte: UInt8, to output: inout Data) throws -> JsonRawValueKind {
+        var segmentStart = start
+        var firstDigit = firstByte
+
+        if firstByte == Ascii.minus {
+            guard let c = try nextBufferedByte(segmentStart: &segmentStart, output: &output) else {
+                throw err(.unexpectedEOF)
+            }
+
+            guard isDigit(c) else {
+                throw errUnexpectedInput(c, expected: "number")
+            }
+
+            firstDigit = c
+        }
+
+        if firstDigit == Ascii.zero {
+            if let c = try peekBufferedByte(segmentStart: &segmentStart, output: &output), isDigit(c) {
+                throw err(.unexpectedInput, "Number with leading zero")
+            }
+        } else {
+            while let c = try peekBufferedByte(segmentStart: &segmentStart, output: &output), isDigit(c) {
+                _ = try nextBufferedByte(segmentStart: &segmentStart, output: &output)
+            }
+        }
+
+        if let c = try peekBufferedByte(segmentStart: &segmentStart, output: &output), c == Ascii.dot {
+            _ = try nextBufferedByte(segmentStart: &segmentStart, output: &output)
+
+            guard let digit = try nextBufferedByte(segmentStart: &segmentStart, output: &output) else {
+                throw err(.unexpectedEOF)
+            }
+            guard isDigit(digit) else {
+                throw errUnexpectedInput(digit, expected: "digits")
+            }
+
+            while let c = try peekBufferedByte(segmentStart: &segmentStart, output: &output), isDigit(c) {
+                _ = try nextBufferedByte(segmentStart: &segmentStart, output: &output)
+            }
+        }
+
+        if let c = try peekBufferedByte(segmentStart: &segmentStart, output: &output), c == Ascii.e || c == Ascii.E {
+            _ = try nextBufferedByte(segmentStart: &segmentStart, output: &output)
+
+            if let sign = try peekBufferedByte(segmentStart: &segmentStart, output: &output), sign == Ascii.minus || sign == Ascii.plus {
+                _ = try nextBufferedByte(segmentStart: &segmentStart, output: &output)
+            }
+
+            guard let digit = try nextBufferedByte(segmentStart: &segmentStart, output: &output) else {
+                throw err(.unexpectedEOF)
+            }
+            guard isDigit(digit) else {
+                throw errUnexpectedInput(digit, expected: "decimal digits")
+            }
+
+            while let c = try peekBufferedByte(segmentStart: &segmentStart, output: &output), isDigit(c) {
+                _ = try nextBufferedByte(segmentStart: &segmentStart, output: &output)
+            }
+        }
+
+        try validateScalarDelimiter(segmentStart: &segmentStart, output: &output)
+        appendBufferedRange(segmentStart..<pos, to: &output)
+        return .number
+    }
+
+    func validateScalarDelimiter(segmentStart: inout Int, output: inout Data) throws {
+        guard let c = try peekBufferedByte(segmentStart: &segmentStart, output: &output) else {
+            return
+        }
+
+        guard isWhitespace(c) || c == Ascii.comma || c == Ascii.rightSquare || c == Ascii.rightBrace else {
+            throw errUnexpectedInput(c)
+        }
+    }
+
+    func peekBufferedByte(segmentStart: inout Int, output: inout Data) throws -> UInt8? {
+        if pos == end {
+            appendBufferedRange(segmentStart..<end, to: &output)
+            guard try readStream() else {
+                return nil
+            }
+            segmentStart = pos
+        }
+
+        guard pos < end else {
+            return nil
+        }
+
+        return buf[pos]
+    }
+
+    func nextBufferedByte(segmentStart: inout Int, output: inout Data) throws -> UInt8? {
+        guard let c = try peekBufferedByte(segmentStart: &segmentStart, output: &output) else {
+            return nil
+        }
+
+        pos += 1
+        if c == Ascii.lf {
+            line += 1
+        }
+        return c
+    }
+
+    func appendBufferedRange(_ range: Range<Int>, to output: inout Data) {
+        guard !range.isEmpty else {
+            return
+        }
+
+        output.append(buf.baseAddress!.advanced(by: range.lowerBound), count: range.count)
     }
         
     func isWhitespace(_ c: UInt8) -> Bool {
